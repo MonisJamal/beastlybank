@@ -34,6 +34,8 @@ from utils.embeds import (
 )
 from database.db import format_wage, parse_wage_to_int
 from utils.lineup_image import generate_lineup_image
+from utils.lineup_views import LineupHubView, build_lineup_payload
+from utils.player_card import generate_player_card
 from utils.sofifa import fetch_sofifa_players
 
 logger = logging.getLogger("BeastlyBank.Squad")
@@ -258,11 +260,12 @@ class EditWageModal(discord.ui.Modal, title="✏️ Edit Player Matchday Wage"):
         max_length=30,
     )
 
-    def __init__(self, squad_cog, player_data: Dict[str, Any], club_data: Dict[str, Any]):
+    def __init__(self, squad_cog, player_data: Dict[str, Any], club_data: Dict[str, Any], mode: str = "image"):
         super().__init__()
         self.squad_cog = squad_cog
         self.player_data = player_data
         self.club_data = club_data
+        self.mode = mode
         w = player_data.get("wage") or 0
         self.wage_input.default = format_wage(int(w)) if w else "0"
 
@@ -288,14 +291,19 @@ class EditWageModal(discord.ui.Modal, title="✏️ Edit Player Matchday Wage"):
             club_query=self.club_data["id"],
         )
         if ok and updated_data:
-            updated_embed = player_card_embed(player=updated_data["player"], club=updated_data["club"])
             updated_view = PlayerInfoView(
                 squad_cog=self.squad_cog,
                 player_data=updated_data["player"],
                 club_data=updated_data["club"],
+                mode=self.mode,
             )
+            payload = updated_view.build_payload()
             try:
-                await interaction.edit_original_response(embed=updated_embed, view=updated_view)
+                await interaction.edit_original_response(
+                    embed=payload["embed"],
+                    attachments=payload["attachments"],
+                    view=updated_view,
+                )
             except Exception:
                 await send_msg(
                     interaction,
@@ -317,16 +325,50 @@ class EditWageModal(discord.ui.Modal, title="✏️ Edit Player Matchday Wage"):
 
 
 class PlayerInfoView(discord.ui.View):
-    """Interactive card view with '✏️ Edit Wage' modal button."""
+    """Interactive player profile view with editorial PNG card, Text toggle, and Edit Wage."""
 
-    def __init__(self, squad_cog, player_data: Dict[str, Any], club_data: Dict[str, Any]):
+    def __init__(
+        self,
+        squad_cog,
+        player_data: Dict[str, Any],
+        club_data: Optional[Dict[str, Any]],
+        mode: str = "image",
+        role_color: Optional[str] = None,
+    ):
         super().__init__(timeout=180)
         self.squad_cog = squad_cog
         self.player_data = player_data
         self.club_data = club_data
+        self.mode = mode
+        self.role_color = role_color
+        self._sync_toggle_label()
 
-    @discord.ui.button(label="Edit Wage", emoji="✏️", style=discord.ButtonStyle.primary)
+    def _sync_toggle_label(self) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button) and child.custom_id == "player_toggle_mode":
+                child.label = "Text View" if self.mode == "image" else "Card View"
+
+    def build_payload(self) -> Dict[str, Any]:
+        if self.mode == "image":
+            buf = generate_player_card(
+                player=self.player_data,
+                club=self.club_data,
+                role_color=self.role_color,
+            )
+            return {"embed": None, "attachments": [discord.File(fp=buf, filename="player_card.png")]}
+        return {
+            "embed": player_card_embed(player=self.player_data, club=self.club_data),
+            "attachments": [],
+        }
+
+    @discord.ui.button(label="Edit Wage", style=discord.ButtonStyle.primary)
     async def edit_wage_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self.club_data:
+            await interaction.response.send_message(
+                embed=error_embed("Free Agent", "This player is not currently registered to a club."),
+                ephemeral=True,
+            )
+            return
         has_perm, perm_msg = await check_squad_permission(
             self.squad_cog.db, interaction.guild_id, interaction.user, self.club_data
         )
@@ -341,8 +383,21 @@ class PlayerInfoView(discord.ui.View):
             squad_cog=self.squad_cog,
             player_data=self.player_data,
             club_data=self.club_data,
+            mode=self.mode,
         )
         await interaction.response.send_modal(modal)
+
+    @discord.ui.button(label="Text View", style=discord.ButtonStyle.secondary, custom_id="player_toggle_mode")
+    async def toggle_mode_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        self.mode = "embed" if self.mode == "image" else "image"
+        self._sync_toggle_label()
+        payload = self.build_payload()
+        await interaction.edit_original_response(
+            embed=payload["embed"],
+            attachments=payload["attachments"],
+            view=self,
+        )
 
 
 class SquadCog(commands.Cog, name="Squad & Lineup"):
@@ -459,67 +514,19 @@ class SquadCog(commands.Cog, name="Squad & Lineup"):
 
         club_info = data["club"]
         formation = data["formation"]
-        starting_players = data["starting"]
-        bench_players = data.get("bench") or []
-        reserves = data.get("reserves") or []
-
-        if view == "image":
-            # Resolve manager display name and avatar
-            manager_name = "Club Manager"
-            manager_avatar_bytes = None
-            owner_id = club_info.get("owner_id")
-            if owner_id and interaction.guild:
-                member = interaction.guild.get_member(owner_id)
-                if member:
-                    manager_name = member.display_name
-                    try:
-                        manager_avatar_bytes = await member.display_avatar.read()
-                    except Exception:
-                        pass
-
-            # Resolve role color
-            role_color = None
-            if club and hasattr(club, "color") and club.color.value != 0:
-                role_color = f"#{club.color.value:06x}"
-            elif club_info.get("role_id") and interaction.guild:
-                guild_role = interaction.guild.get_role(club_info["role_id"])
-                if guild_role and guild_role.color.value != 0:
-                    role_color = f"#{guild_role.color.value:06x}"
-
-            # Custom branding fields from database
-            custom_branding = {
-                "kit_primary": club_info.get("kit_primary"),
-                "kit_secondary": club_info.get("kit_secondary"),
-                "slogan_1": club_info.get("slogan_1"),
-                "slogan_2": club_info.get("slogan_2"),
-                "chant": club_info.get("chant"),
-                "logo_url": club_info.get("logo_url"),
-            }
-
-            team_name = f"[{club_info['tag']}] {club_info['name']}" if club_info.get("tag") else club_info.get("name", "Beastly FC")
-
-            buf = generate_lineup_image(
-                team_name=team_name,
-                manager_name=manager_name,
-                formation_name=formation,
-                starting_players=starting_players,
-                bench_players=bench_players,
-                reserves=reserves,
-                role_color=role_color,
-                custom_branding=custom_branding,
-                manager_avatar_bytes=manager_avatar_bytes,
-            )
-            file = discord.File(fp=buf, filename="lineup.png")
-            await send_msg(interaction, file=file)
+        payload = await build_lineup_payload(interaction.guild, data, mode=view, club_role=club)
+        hub_view = LineupHubView(
+            db=self.db,
+            club_data=club_info,
+            current_formation=formation,
+            mode=view,
+            club_role=club,
+            perm_checker=check_squad_permission,
+        )
+        if payload["attachments"]:
+            await send_msg(interaction, file=payload["attachments"][0], view=hub_view)
         else:
-            embed = club_lineup_embed(
-                club=club_info,
-                formation=formation,
-                starting_players=starting_players,
-                bench_players=bench_players,
-                reserves=reserves,
-            )
-            await send_msg(interaction, embed=embed)
+            await send_msg(interaction, embed=payload["embed"], view=hub_view)
 
     @app_commands.command(name="lineup", description="View clean matchday pitch lineup for a club.")
     @app_commands.describe(
@@ -684,9 +691,23 @@ class SquadCog(commands.Cog, name="Squad & Lineup"):
             await send_msg(interaction, embed=error_embed("Player Not Found", msg), ephemeral=True)
             return
 
-        embed = player_card_embed(player=data["player"], club=data["club"])
-        view = PlayerInfoView(squad_cog=self, player_data=data["player"], club_data=data["club"])
-        await send_msg(interaction, embed=embed, view=view)
+        role_color = None
+        if club and hasattr(club, "color") and club.color.value != 0:
+            role_color = f"#{club.color.value:06x}"
+        elif data.get("club") and data["club"].get("role_id") and interaction.guild:
+            gr = interaction.guild.get_role(data["club"]["role_id"])
+            if gr and gr.color.value != 0:
+                role_color = f"#{gr.color.value:06x}"
+
+        view = PlayerInfoView(
+            squad_cog=self,
+            player_data=data["player"],
+            club_data=data["club"],
+            mode="image",
+            role_color=role_color,
+        )
+        payload = view.build_payload()
+        await send_msg(interaction, file=payload["attachments"][0], view=view)
 
     @player_group.command(name="add", description="Add a player to your club squad (SoFIFA auto-fill or Custom).")
     @app_commands.describe(
@@ -1493,56 +1514,21 @@ class SquadCog(commands.Cog, name="Squad & Lineup"):
             await ctx.send(embed=error_embed("Lineup Unavailable", msg))
             return
 
-        club_info = data["club"]
-        formation = data["formation"]
-        starting_players = data["starting"]
-        bench_players = data.get("bench") or []
-        reserves = data.get("reserves") or []
-
-        manager_name = "Club Manager"
-        manager_avatar_bytes = None
-        owner_id = club_info.get("owner_id")
-        if owner_id and ctx.guild:
-            member = ctx.guild.get_member(owner_id)
-            if member:
-                manager_name = member.display_name
-                try:
-                    manager_avatar_bytes = await member.display_avatar.read()
-                except Exception:
-                    pass
-
-        role_color = None
-        if ctx.message.role_mentions and ctx.message.role_mentions[0].color.value != 0:
-            role_color = f"#{ctx.message.role_mentions[0].color.value:06x}"
-        elif club_info.get("role_id") and ctx.guild:
-            gr = ctx.guild.get_role(club_info["role_id"])
-            if gr and gr.color.value != 0:
-                role_color = f"#{gr.color.value:06x}"
-
-        custom_branding = {
-            "kit_primary": club_info.get("kit_primary"),
-            "kit_secondary": club_info.get("kit_secondary"),
-            "slogan_1": club_info.get("slogan_1"),
-            "slogan_2": club_info.get("slogan_2"),
-            "chant": club_info.get("chant"),
-            "logo_url": club_info.get("logo_url"),
-        }
-
-        team_name = f"[{club_info['tag']}] {club_info['name']}" if club_info.get("tag") else club_info.get("name", "Beastly FC")
-
-        buf = generate_lineup_image(
-            team_name=team_name,
-            manager_name=manager_name,
-            formation_name=formation,
-            starting_players=starting_players,
-            bench_players=bench_players,
-            reserves=reserves,
-            role_color=role_color,
-            custom_branding=custom_branding,
-            manager_avatar_bytes=manager_avatar_bytes,
+        payload = await build_lineup_payload(
+            ctx.guild,
+            data,
+            mode="image",
+            club_role=(ctx.message.role_mentions[0] if ctx.message.role_mentions else None),
         )
-        file = discord.File(fp=buf, filename="lineup.png")
-        await ctx.send(file=file)
+        hub_view = LineupHubView(
+            db=self.db,
+            club_data=data["club"],
+            current_formation=data["formation"],
+            mode="image",
+            club_role=(ctx.message.role_mentions[0] if ctx.message.role_mentions else None),
+            perm_checker=check_squad_permission,
+        )
+        await ctx.send(file=payload["attachments"][0], view=hub_view)
 
     @commands.command(name="ovr", aliases=["ratings", "teamrating", "teamovr"])
     async def prefix_ovr(self, ctx: commands.Context, *args):
@@ -1746,9 +1732,23 @@ class SquadCog(commands.Cog, name="Squad & Lineup"):
             await ctx.send(embed=error_embed("Player Not Found", msg))
             return
 
-        embed = player_card_embed(player=data["player"], club=data["club"])
-        view = PlayerInfoView(squad_cog=self, player_data=data["player"], club_data=data["club"])
-        await ctx.send(embed=embed, view=view)
+        role_color = None
+        if target_role and hasattr(target_role, "color") and target_role.color.value != 0:
+            role_color = f"#{target_role.color.value:06x}"
+        elif data.get("club") and data["club"].get("role_id") and ctx.guild:
+            gr = ctx.guild.get_role(data["club"]["role_id"])
+            if gr and gr.color.value != 0:
+                role_color = f"#{gr.color.value:06x}"
+
+        view = PlayerInfoView(
+            squad_cog=self,
+            player_data=data["player"],
+            club_data=data["club"],
+            mode="image",
+            role_color=role_color,
+        )
+        payload = view.build_payload()
+        await ctx.send(file=payload["attachments"][0], view=view)
 
     @commands.command(name="addplayer")
     async def prefix_addplayer(self, ctx: commands.Context, *args):

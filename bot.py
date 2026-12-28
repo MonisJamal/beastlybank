@@ -132,9 +132,9 @@ class BeastlyBankBot(commands.Bot):
         # Guarded with a strict timeout so bot startup and Gateway connection never hang
         try:
             from utils.backup import restore_database_from_discord
-            await asyncio.wait_for(restore_database_from_discord(self), timeout=5.0)
+            await asyncio.wait_for(restore_database_from_discord(self), timeout=30.0)
         except asyncio.TimeoutError:
-            logger.warning("⏱️ Cloud database restore check timed out (5.0s limit reached). Proceeding with startup.")
+            logger.warning("⏱️ Cloud database restore check timed out (30.0s limit reached). Proceeding with startup.")
         except Exception as e:
             logger.warning("⚠️ Cloud database restore encountered an error: %s. Proceeding with startup.", e)
 

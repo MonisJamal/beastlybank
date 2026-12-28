@@ -87,18 +87,25 @@ async def restore_database_from_discord(bot: commands.Bot) -> bool:
 
     logger.info("🔍 Checking Discord backup channel (%d) for database snapshots...", BACKUP_CHANNEL_ID)
     try:
-        messages = await asyncio.wait_for(bot.http.logs_from(BACKUP_CHANNEL_ID, limit=50), timeout=5.0)
+        messages = await asyncio.wait_for(bot.http.logs_from(BACKUP_CHANNEL_ID, limit=50), timeout=15.0)
         for msg in messages:
             for att in msg.get("attachments", []):
                 filename = att.get("filename", "").lower()
-                if filename.endswith(".db") or filename.endswith(".sqlite"):
+                if filename.endswith((".db", ".sqlite", ".zip")):
                     url = att.get("url")
-                    client_timeout = aiohttp.ClientTimeout(total=5.0, connect=2.0)
+                    client_timeout = aiohttp.ClientTimeout(total=25.0, connect=5.0)
                     async with aiohttp.ClientSession(timeout=client_timeout) as session:
                         async with session.get(url) as resp:
                             if resp.status == 200:
                                 data = await resp.read()
                                 if len(data) > 0:
+                                    if filename.endswith(".zip"):
+                                        import io, zipfile
+                                        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                                            db_names = [n for n in zf.namelist() if n.lower().endswith((".db", ".sqlite"))]
+                                            if not db_names:
+                                                continue
+                                            data = zf.read(db_names[0])
                                     target = Path(DATABASE_PATH)
                                     target.parent.mkdir(parents=True, exist_ok=True)
                                     with open(target, "wb") as f:
@@ -186,10 +193,17 @@ async def upload_database_backup(
             except Exception:
                 pass
 
+        import io, zipfile
+        zip_buffer = io.BytesIO()
+        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.write(str(db_path), arcname="beastlybank.db")
+        zip_buffer.seek(0)
+        zip_kb = len(zip_buffer.getvalue()) / 1024
+
         desc = (
             f"**Timestamp:** `{now_str}`\n"
             f"**Trigger:** {reason}\n"
-            f"**File Size:** `{size_kb:.1f} KB`\n"
+            f"**File Size:** `{size_kb:.1f} KB` (Compressed: `{zip_kb:.1f} KB`)\n"
         )
         if stats and stats.get("total_clubs"):
             desc += f"**Registered Clubs:** `{stats.get('total_clubs', 0)}` • **Users:** `{stats.get('total_users', 0)}`\n"
@@ -201,7 +215,7 @@ async def upload_database_backup(
         )
         embed.set_footer(text=f"{BOT_NAME} Automated Persistence Guard")
 
-        file = discord.File(str(db_path), filename="beastlybank.db")
+        file = discord.File(zip_buffer, filename="beastlybank_backup.zip")
         msg = await channel.send(embed=embed, file=file)
 
         global _last_backup_mtime, _last_backup_timestamp

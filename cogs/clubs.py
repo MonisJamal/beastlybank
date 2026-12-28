@@ -696,7 +696,17 @@ class Clubs(commands.GroupCog, name="club", description="Manage BeastlyFC Club T
         member_ids = [m["user_id"] for m in members[:12] if m.get("user_id")]
         member_names = await resolve_user_names(self.bot, interaction.guild, member_ids)
         embed = club_info_embed(target_club, members, owner_name=owner_name, member_names=member_names)
-        await send_msg(interaction, embed=embed)
+        from utils.club_views import ClubHubView
+        hub_view = ClubHubView(
+            bot=self.bot,
+            club_data=target_club,
+            club_role=club,
+            owner_name=owner_name,
+            members=members,
+            member_names=member_names,
+            active_tab="overview",
+        )
+        await send_msg(interaction, embed=embed, view=hub_view)
 
     @app_commands.command(
         name="payroll",
@@ -1315,32 +1325,11 @@ class Clubs(commands.GroupCog, name="club", description="Manage BeastlyFC Club T
 
 
 class TransferMarket(commands.Cog):
-    """Top-level transfer commands for BeastlyFC transfer market (/transfer and bb!transfer)."""
+    """Top-level prefix transfer command (bb!transfer). Slash command lives under /club transfer."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.db = bot.db  # type: ignore
-
-    @app_commands.command(
-        name="transfer",
-        description="Transfer a player between clubs with official transfer fee disbursement.",
-    )
-    @app_commands.describe(
-        player="The BeastlyFC player being transferred (custom written name, e.g. Erling Haaland)",
-        from_club="Selling club Discord role mention",
-        to_club="Destination/Buying club Discord role mention",
-        amount="Transfer fee in Cash (e.g. 26e6 for 26M, 3e7 for 30M, 500k, 0)",
-    )
-    @require_beastlyfc()
-    async def transfer(
-        self,
-        interaction: discord.Interaction,
-        player: str,
-        from_club: discord.Role,
-        to_club: discord.Role,
-        amount: str,
-    ):
-        await execute_transfer(self.db, interaction, player, from_club, to_club, amount)
 
     @commands.command(name="transfer")
     async def prefix_transfer(self, ctx: commands.Context, *args):
@@ -1401,63 +1390,11 @@ class TransferMarket(commands.Cog):
 
 
 class ClubHistoryTop(commands.Cog):
-    """Top-level /clubhistory command."""
+    """Top-level prefix clubhistory command (bb!clubhistory). Slash command lives under /club history."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.db = bot.db  # type: ignore
-
-    @app_commands.command(
-        name="clubhistory",
-        description="View recent transactions and ledger history for your club treasury.",
-    )
-    @app_commands.describe(club="Club role mention (defaults to your own club)")
-    @require_beastlyfc()
-    async def clubhistory_top(
-        self,
-        interaction: discord.Interaction,
-        club: Optional[discord.Role] = None,
-    ):
-        if club:
-            target_club = await self.db.get_or_create_club_from_role(
-                interaction.guild_id, club, default_owner_id=interaction.user.id
-            )
-        else:
-            target_club = await self.db.get_club_by_user(interaction.guild_id, interaction.user.id)
-
-        if not target_club:
-            target_str = f"for role {club.mention}" if club else "for your account"
-            await interaction.response.send_message(
-                embed=error_embed("Club Not Found", f"No club found {target_str}."),
-                ephemeral=True,
-            )
-            return
-
-        txs = await self.db.get_club_transactions(target_club["id"], interaction.guild_id, limit=8)
-
-        role_str = f" • <@&{target_club['role_id']}>" if target_club.get("role_id") else ""
-        embed = create_beastly_embed(
-            title=f"📜 Club Treasury History • [{target_club['tag']}] {target_club['name']}{role_str}",
-            description=f"Official treasury activity for **[{target_club['tag']}] {target_club['name']}**:\n━━━━━━━━━━━━━━━━━━━━━━",
-            color=COLOR_PITCH_GREEN,
-        )
-
-        if not txs:
-            embed.description += "\n*No recorded transactions found for this club.*"
-        else:
-            for t in txs:
-                curr_info = CURRENCIES.get(t["currency"], {})
-                emoji = curr_info.get("emoji", "💰")
-                tx_type = t["tx_type"].replace("_", " ").title()
-                reason = t.get("reason") or "No memo"
-                time_str = t.get("created_at", "")[:16]
-                embed.add_field(
-                    name=f"#{t['id']} | {tx_type} — {emoji} {t['amount']:,}",
-                    value=f"📝 *{reason}* • `{time_str}`",
-                    inline=False,
-                )
-
-        await interaction.response.send_message(embed=embed)
 
     @commands.command(name="clubhistory", aliases=["chistory", "ch"])
     async def prefix_clubhistory(self, ctx: commands.Context, *, club_query: Optional[str] = None):
@@ -2151,6 +2088,5 @@ async def setup(bot: commands.Bot):
     await bot.add_cog(ClubHistoryTop(bot))
     await bot.add_cog(ClubPrefixCommands(bot))
     await bot.add_cog(TransferMarket(bot))
-    await bot.add_cog(ClubBrandingCog(bot))
 
 

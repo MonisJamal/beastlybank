@@ -324,8 +324,106 @@ class EditWageModal(discord.ui.Modal, title="✏️ Edit Player Matchday Wage"):
             )
 
 
+class EditPlayerDetailsModal(discord.ui.Modal, title="Edit Player Details"):
+    """Modal for quick-editing jersey number, position, OVR, and POT."""
+
+    def __init__(self, view: "PlayerInfoView"):
+        super().__init__()
+        self.parent_view = view
+        p = view.player_data
+        self.number_input = discord.ui.TextInput(
+            label="Jersey Number (0-99)",
+            default=(str(p["number"]) if p.get("number") is not None else ""),
+            required=False,
+            max_length=3,
+        )
+        self.position_input = discord.ui.TextInput(
+            label="Primary Position (e.g. ST, CM, CB, GK)",
+            default=str(p.get("position") or ""),
+            required=False,
+            max_length=6,
+        )
+        self.rating_input = discord.ui.TextInput(
+            label="Overall Rating (1-99)",
+            default=(str(p["rating"]) if p.get("rating") is not None else ""),
+            required=False,
+            max_length=3,
+        )
+        self.potential_input = discord.ui.TextInput(
+            label="Potential Rating (1-99)",
+            default=(str(p["potential"]) if p.get("potential") is not None else ""),
+            required=False,
+            max_length=3,
+        )
+        for item in (self.number_input, self.position_input, self.rating_input, self.potential_input):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        kwargs: Dict[str, Any] = {}
+        num_s = self.number_input.value.strip()
+        if num_s:
+            if not num_s.isdigit() or not (0 <= int(num_s) <= 99):
+                await interaction.response.send_message(
+                    embed=error_embed("Invalid Number", "Jersey number must be between **0** and **99**."),
+                    ephemeral=True,
+                )
+                return
+            kwargs["number"] = int(num_s)
+
+        pos_s = self.position_input.value.strip().upper()
+        if pos_s:
+            if pos_s not in VALID_POSITIONS:
+                await interaction.response.send_message(
+                    embed=error_embed("Invalid Position", f"Choose one of: `{', '.join(VALID_POSITIONS)}`"),
+                    ephemeral=True,
+                )
+                return
+            kwargs["position"] = pos_s
+
+        rat_s = self.rating_input.value.strip()
+        if rat_s:
+            if not rat_s.isdigit() or not (1 <= int(rat_s) <= 99):
+                await interaction.response.send_message(
+                    embed=error_embed("Invalid Rating", "Overall rating must be between **1** and **99**."),
+                    ephemeral=True,
+                )
+                return
+            kwargs["rating"] = int(rat_s)
+
+        pot_s = self.potential_input.value.strip()
+        if pot_s:
+            if not pot_s.isdigit() or not (1 <= int(pot_s) <= 99):
+                await interaction.response.send_message(
+                    embed=error_embed("Invalid Potential", "Potential rating must be between **1** and **99**."),
+                    ephemeral=True,
+                )
+                return
+            kwargs["potential"] = int(pot_s)
+
+        if not kwargs:
+            await interaction.response.send_message(
+                embed=error_embed("Nothing Updated", "Fill in at least one field to update."),
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer()
+        ok, msg, _ = await self.parent_view.squad_cog.db.edit_club_player(
+            guild_id=interaction.guild_id,
+            club_query=self.parent_view.club_data["id"],
+            player_name=self.parent_view.player_data["player_name"],
+            default_owner_id=interaction.user.id,
+            **kwargs,
+        )
+        if not ok:
+            await interaction.followup.send(embed=error_embed("Update Failed", msg), ephemeral=True)
+            return
+
+        await self.parent_view.refresh_message(interaction)
+
+
 class PlayerInfoView(discord.ui.View):
-    """Interactive player profile view with editorial PNG card, Text toggle, and Edit Wage."""
+    """Interactive player profile view with editorial PNG card, Edit Details, Move Slot, Edit Wage, and Text toggle."""
 
     def __init__(
         self,
@@ -341,12 +439,34 @@ class PlayerInfoView(discord.ui.View):
         self.club_data = club_data
         self.mode = mode
         self.role_color = role_color
+
+        # Add squad slot selector only when player belongs to a club
+        if self.club_data:
+            cur_status = str(self.player_data.get("status") or "starting").lower()
+            self.slot_select = discord.ui.Select(
+                placeholder="Move squad slot…",
+                options=[
+                    discord.SelectOption(label="Starting XI", value="starting", default=(cur_status == "starting")),
+                    discord.SelectOption(label="Substitutes Bench", value="bench", default=(cur_status == "bench")),
+                    discord.SelectOption(label="Reserves", value="reserve", default=(cur_status == "reserve")),
+                ],
+                row=1,
+            )
+            self.slot_select.callback = self._on_move_slot
+            self.add_item(self.slot_select)
+        else:
+            self.slot_select = None
+
         self._sync_toggle_label()
 
     def _sync_toggle_label(self) -> None:
+        cur_status = str(self.player_data.get("status") or "starting").lower()
         for child in self.children:
             if isinstance(child, discord.ui.Button) and child.custom_id == "player_toggle_mode":
                 child.label = "Text View" if self.mode == "image" else "Card View"
+        if self.slot_select:
+            for opt in self.slot_select.options:
+                opt.default = (opt.value == cur_status)
 
     def build_payload(self) -> Dict[str, Any]:
         if self.mode == "image":
@@ -361,7 +481,63 @@ class PlayerInfoView(discord.ui.View):
             "attachments": [],
         }
 
-    @discord.ui.button(label="Edit Wage", style=discord.ButtonStyle.primary)
+    async def refresh_message(self, interaction: discord.Interaction) -> None:
+        ok, _, updated_data = await self.squad_cog.db.get_player_info(
+            guild_id=interaction.guild_id,
+            player_name=self.player_data["player_name"],
+            club_query=(self.club_data["id"] if self.club_data else None),
+        )
+        if ok and updated_data:
+            self.player_data = updated_data["player"]
+            self.club_data = updated_data["club"]
+        self._sync_toggle_label()
+        payload = self.build_payload()
+        await interaction.edit_original_response(
+            embed=payload["embed"],
+            attachments=payload["attachments"],
+            view=self,
+        )
+
+    async def _on_move_slot(self, interaction: discord.Interaction):
+        if not self.club_data:
+            return
+        has_perm, perm_msg = await check_squad_permission(
+            self.squad_cog.db, interaction.guild_id, interaction.user, self.club_data
+        )
+        if not has_perm:
+            await interaction.response.send_message(embed=error_embed("Permission Denied", perm_msg), ephemeral=True)
+            return
+        new_status = self.slot_select.values[0]
+        await interaction.response.defer()
+        ok, msg, _ = await self.squad_cog.db.edit_club_player(
+            guild_id=interaction.guild_id,
+            club_query=self.club_data["id"],
+            player_name=self.player_data["player_name"],
+            status=new_status,
+            default_owner_id=interaction.user.id,
+        )
+        if not ok:
+            await interaction.followup.send(embed=error_embed("Move Failed", msg), ephemeral=True)
+            return
+        await self.refresh_message(interaction)
+
+    @discord.ui.button(label="Edit Details", style=discord.ButtonStyle.primary, row=0)
+    async def edit_details_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self.club_data:
+            await interaction.response.send_message(
+                embed=error_embed("Free Agent", "This player is not currently registered to a club."),
+                ephemeral=True,
+            )
+            return
+        has_perm, perm_msg = await check_squad_permission(
+            self.squad_cog.db, interaction.guild_id, interaction.user, self.club_data
+        )
+        if not has_perm:
+            await interaction.response.send_message(embed=error_embed("Permission Denied", perm_msg), ephemeral=True)
+            return
+        await interaction.response.send_modal(EditPlayerDetailsModal(self))
+
+    @discord.ui.button(label="Edit Wage", style=discord.ButtonStyle.secondary, row=0)
     async def edit_wage_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not self.club_data:
             await interaction.response.send_message(
@@ -387,7 +563,7 @@ class PlayerInfoView(discord.ui.View):
         )
         await interaction.response.send_modal(modal)
 
-    @discord.ui.button(label="Text View", style=discord.ButtonStyle.secondary, custom_id="player_toggle_mode")
+    @discord.ui.button(label="Text View", style=discord.ButtonStyle.secondary, custom_id="player_toggle_mode", row=0)
     async def toggle_mode_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         self.mode = "embed" if self.mode == "image" else "image"
@@ -1386,36 +1562,6 @@ class SquadCog(commands.Cog, name="Squad & Lineup"):
 
         embed = success_embed("Position Switched", msg)
         await send_msg(interaction, embed=embed)
-
-    @app_commands.command(name="switchpos", description="Switch a player's tactical position in the lineup.")
-    @app_commands.describe(
-        player="Player name or Discord mention",
-        position="Target tactical position (e.g. GK, CB, LB, RB, CDM, CM, CAM, LM, RM, LW, RW, ST, CF)",
-        club="Target club role (defaults to your club)",
-    )
-    async def slash_switchpos(
-        self,
-        interaction: discord.Interaction,
-        player: str,
-        position: str,
-        club: Optional[discord.Role] = None,
-    ):
-        await self.slash_player_switchpos(interaction, player, position, club)
-
-    @app_commands.command(name="switch", description="Switch a player's tactical position in the lineup.")
-    @app_commands.describe(
-        player="Player name or Discord mention",
-        position="Target tactical position (e.g. GK, CB, LB, RB, CDM, CM, CAM, LM, RM, LW, RW, ST, CF)",
-        club="Target club role (defaults to your club)",
-    )
-    async def slash_switch(
-        self,
-        interaction: discord.Interaction,
-        player: str,
-        position: str,
-        club: Optional[discord.Role] = None,
-    ):
-        await self.slash_player_switchpos(interaction, player, position, club)
 
     # ==========================================
     # PREFIX COMMANDS (bb!)

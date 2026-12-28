@@ -323,12 +323,20 @@ class DatabaseManager:
                     sofifa_url TEXT NOT NULL,
                     data_json TEXT NOT NULL,
                     search_text TEXT,
+                    gender TEXT NOT NULL DEFAULT 'male',
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
                 """
             )
+            await cur.execute("PRAGMA table_info(sofifa_players);")
+            sp_cols = {r[1] for r in await cur.fetchall()}
+            if "gender" not in sp_cols:
+                await cur.execute("ALTER TABLE sofifa_players ADD COLUMN gender TEXT NOT NULL DEFAULT 'male';")
             await cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sofifa_lookup ON sofifa_players (LOWER(name), LOWER(full_name));"
+            )
+            await cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sofifa_gender_ovr ON sofifa_players (gender, overall_rating DESC);"
             )
             await cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sofifa_search ON sofifa_players (search_text);"
@@ -4523,8 +4531,8 @@ class DatabaseManager:
                         INSERT INTO sofifa_players (
                             id, name, full_name, primary_pos, positions,
                             overall_rating, potential, age, team, nationality,
-                            value, wage, avatar_url, sofifa_url, data_json, search_text
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            value, wage, avatar_url, sofifa_url, data_json, search_text, gender
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(id) DO UPDATE SET
                             name = excluded.name,
                             full_name = excluded.full_name,
@@ -4540,7 +4548,8 @@ class DatabaseManager:
                             avatar_url = excluded.avatar_url,
                             sofifa_url = excluded.sofifa_url,
                             data_json = excluded.data_json,
-                            search_text = excluded.search_text;
+                            search_text = excluded.search_text,
+                            gender = excluded.gender;
                         """,
                         (
                             p["id"],
@@ -4549,16 +4558,17 @@ class DatabaseManager:
                             p.get("primary_pos", "ST"),
                             p.get("positions", p.get("primary_pos", "ST")),
                             int(p.get("overall_rating", 75)),
-                            int(p.get("potential", 75)),
-                            int(p.get("age", 25)),
+                            int(p["potential"]) if p.get("potential") not in (None, "") else 0,
+                            int(p["age"]) if p.get("age") not in (None, "") else 0,
                             p.get("team", "Free Agent"),
                             p.get("nationality", "Unknown"),
-                            p.get("value", "€0"),
-                            p.get("wage", "€0"),
+                            p.get("value") or "",
+                            p.get("wage") or "",
                             p.get("avatar", ""),
                             p.get("url", f"https://sofifa.com/player/{p['id']}"),
                             json.dumps(p),
                             search_text,
+                            str(p.get("gender") or "male").lower(),
                         ),
                     )
                     inserted += 1
@@ -4579,7 +4589,7 @@ class DatabaseManager:
             if not clean:
                 await cur.execute(
                     """
-                    SELECT id, name, full_name, primary_pos, overall_rating, potential, team, avatar_url, sofifa_url
+                    SELECT id, name, full_name, primary_pos, overall_rating, potential, team, avatar_url, sofifa_url, gender
                     FROM sofifa_players
                     ORDER BY overall_rating DESC, potential DESC
                     LIMIT ?;
@@ -4597,7 +4607,7 @@ class DatabaseManager:
 
                 await cur.execute(
                     """
-                    SELECT id, name, full_name, primary_pos, overall_rating, potential, team, avatar_url, sofifa_url
+                    SELECT id, name, full_name, primary_pos, overall_rating, potential, team, avatar_url, sofifa_url, gender
                     FROM sofifa_players
                     WHERE search_text LIKE ? OR LOWER(name) LIKE ? OR LOWER(full_name) LIKE ?
                        OR search_text LIKE ? OR LOWER(name) LIKE ? OR LOWER(full_name) LIKE ?
@@ -4666,6 +4676,148 @@ class DatabaseManager:
             if row:
                 return json.loads(row["data_json"])
         return None
+
+    async def ensure_sofifa_women_seeded(self) -> int:
+        """Idempotently load official FC 26 (Sep 2025) women's players into sofifa_players."""
+        conn = await self.connect()
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT COUNT(*) FROM sofifa_players WHERE gender = 'female';")
+            row = await cur.fetchone()
+            if row and row[0] > 0:
+                return 0
+        seed_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "fc26_women_seed.json")
+        if not os.path.exists(seed_path):
+            return 0
+        try:
+            with open(seed_path, "r", encoding="utf-8") as f:
+                women = json.load(f)
+            return await self.cache_sofifa_players(women)
+        except Exception as e:
+            logger.warning("Failed to seed FC 26 women players: %s", e)
+            return 0
+
+    async def filter_sofifa_players(
+        self,
+        query: str = "",
+        gender: str = "all",
+        position: str = "ALL",
+        min_ovr: Optional[int] = None,
+        max_ovr: Optional[int] = None,
+        min_pot: Optional[int] = None,
+        max_pot: Optional[int] = None,
+        min_age: Optional[int] = None,
+        max_age: Optional[int] = None,
+        nationality: str = "",
+        team: str = "",
+        sort: str = "ovr_desc",
+        limit: int = 10,
+        offset: int = 0,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Website-style multi-filter query over cached SoFIFA men + FC 26 women players."""
+        where_parts: List[str] = ["1 = 1"]
+        params: List[Any] = []
+
+        g = str(gender or "all").strip().lower()
+        if g in ("male", "female"):
+            where_parts.append("gender = ?")
+            params.append(g)
+
+        clean_q = (query or "").strip()
+        if clean_q:
+            norm = _normalize_search_text(clean_q)
+            where_parts.append("(search_text LIKE ? OR LOWER(name) LIKE ? OR LOWER(full_name) LIKE ?)")
+            params.extend([f"%{norm}%", f"%{clean_q.lower()}%", f"%{clean_q.lower()}%"])
+
+        pos_groups = {
+            "DEF": ("CB", "LB", "RB", "LWB", "RWB"),
+            "MID": ("CDM", "CM", "CAM", "LM", "RM"),
+            "ATT": ("LW", "RW", "ST", "CF"),
+        }
+        pos_up = (position or "ALL").strip().upper()
+        if pos_up and pos_up != "ALL":
+            if pos_up in pos_groups:
+                sub = " OR ".join(["primary_pos = ? OR (', ' || COALESCE(positions, '') || ',') LIKE ?"] * len(pos_groups[pos_up]))
+                where_parts.append(f"({sub})")
+                for gp in pos_groups[pos_up]:
+                    params.extend([gp, f"% {gp},%"])
+            else:
+                where_parts.append("(primary_pos = ? OR (', ' || COALESCE(positions, '') || ',') LIKE ?)")
+                params.extend([pos_up, f"% {pos_up},%"])
+
+        if min_ovr is not None:
+            where_parts.append("overall_rating >= ?")
+            params.append(int(min_ovr))
+        if max_ovr is not None:
+            where_parts.append("overall_rating <= ?")
+            params.append(int(max_ovr))
+        if min_pot is not None:
+            where_parts.append("potential > 0 AND potential >= ?")
+            params.append(int(min_pot))
+        if max_pot is not None:
+            where_parts.append("potential > 0 AND potential <= ?")
+            params.append(int(max_pot))
+        if min_age is not None:
+            where_parts.append("age > 0 AND age >= ?")
+            params.append(int(min_age))
+        if max_age is not None:
+            where_parts.append("age > 0 AND age <= ?")
+            params.append(int(max_age))
+
+        clean_nat = (nationality or "").strip()
+        if clean_nat:
+            where_parts.append("LOWER(COALESCE(nationality, '')) LIKE ?")
+            params.append(f"%{clean_nat.lower()}%")
+
+        clean_team = (team or "").strip()
+        if clean_team:
+            where_parts.append("LOWER(COALESCE(team, '')) LIKE ?")
+            params.append(f"%{clean_team.lower()}%")
+
+        where_sql = " AND ".join(where_parts)
+        conn = await self.connect()
+        async with conn.cursor() as cur:
+            await cur.execute(
+                f"""
+                SELECT id, name, full_name, primary_pos, positions, overall_rating, potential,
+                       age, team, nationality, value, wage, avatar_url, sofifa_url, gender
+                FROM sofifa_players
+                WHERE {where_sql};
+                """,
+                tuple(params),
+            )
+            all_rows = [dict(r) for r in await cur.fetchall()]
+
+        def _parse_euro(val: Any) -> float:
+            s = str(val or "").strip().upper().replace("€", "").replace(",", "")
+            if not s:
+                return -1.0
+            try:
+                if s.endswith("M"):
+                    return float(s[:-1]) * 1_000_000
+                if s.endswith("K"):
+                    return float(s[:-1]) * 1_000
+                return float(s)
+            except ValueError:
+                return -1.0
+
+        sort_key = (sort or "ovr_desc").lower()
+        if sort_key == "pot_desc":
+            all_rows.sort(key=lambda r: (r["potential"] or -1, r["overall_rating"]), reverse=True)
+        elif sort_key == "growth_desc":
+            all_rows.sort(key=lambda r: ((r["potential"] - r["overall_rating"]) if (r["potential"] or 0) > 0 else -999, r["potential"] or -1, r["overall_rating"]), reverse=True)
+        elif sort_key == "age_asc":
+            all_rows.sort(key=lambda r: (r["age"] if (r["age"] or 0) > 0 else 999, -r["overall_rating"]))
+        elif sort_key == "age_desc":
+            all_rows.sort(key=lambda r: (r["age"] or -1, r["overall_rating"]), reverse=True)
+        elif sort_key == "value_desc":
+            all_rows.sort(key=lambda r: (_parse_euro(r.get("value")), r["overall_rating"]), reverse=True)
+        elif sort_key == "wage_desc":
+            all_rows.sort(key=lambda r: (_parse_euro(r.get("wage")), r["overall_rating"]), reverse=True)
+        else:
+            all_rows.sort(key=lambda r: (r["overall_rating"], r["potential"] or -1), reverse=True)
+
+        total = len(all_rows)
+        return all_rows[offset : offset + limit], total
 
     async def get_cached_sofifa_player_count(self) -> int:
         """Count total cached SoFIFA players."""

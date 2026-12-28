@@ -212,22 +212,77 @@ async def fetch_sofifa_players(
     return results
 
 
+def build_sofifa_filter_url(
+    keyword: str = "",
+    position: Optional[str] = None,
+    min_ovr: Optional[int] = None,
+    max_ovr: Optional[int] = None,
+    min_pot: Optional[int] = None,
+    max_pot: Optional[int] = None,
+    min_age: Optional[int] = None,
+    max_age: Optional[int] = None,
+    sort: str = "ovr_desc",
+    roster: str = SOFIFA_ROSTER_VERSION,
+) -> str:
+    """Build a direct SoFIFA website filter URL pinned to the Sep 19, 2025 roster (r=260004)."""
+    params: List[Tuple[str, str]] = [("r", roster), ("set", "true")]
+    if keyword:
+        params.append(("keyword", keyword))
+    pos_map = {
+        "DEF": ["CB", "LB", "RB", "LWB", "RWB"],
+        "MID": ["CDM", "CM", "CAM", "LM", "RM"],
+        "ATT": ["LW", "RW", "ST", "CF"],
+    }
+    if position and position.upper() != "ALL":
+        for p in pos_map.get(position.upper(), [position.upper()]):
+            params.append(("pn[]", p))
+    if min_ovr is not None:
+        params.append(("oal", str(min_ovr)))
+    if max_ovr is not None:
+        params.append(("oah", str(max_ovr)))
+    if min_pot is not None:
+        params.append(("ptl", str(min_pot)))
+    if max_pot is not None:
+        params.append(("pth", str(max_pot)))
+    if min_age is not None:
+        params.append(("ael", str(min_age)))
+    if max_age is not None:
+        params.append(("aeh", str(max_age)))
+    sort_map = {
+        "ovr_desc": ("oa", "desc"),
+        "pot_desc": ("pt", "desc"),
+        "age_asc": ("ae", "asc"),
+        "age_desc": ("ae", "desc"),
+        "value_desc": ("vl", "desc"),
+        "wage_desc": ("wg", "desc"),
+    }
+    col, direction = sort_map.get(sort, ("oa", "desc"))
+    params.append(("col", col))
+    params.append(("sort", direction))
+    return f"{SOFIFA_BASE_URL}?" + urllib.parse.urlencode(params)
+
+
 def sofifa_player_embed(player: Dict[str, Any]) -> discord.Embed:
     """
     Generate a clean, focused, broadcast-style player card embed.
-    Specifically displays: Photo, OVR & Potential, Positions, Age, Market Value, Wages, Club, and Link.
+    Handles both men (SoFIFA Sep 19, 2025 r=260004) and women (EA FC 26 Sep 2025 launch ratings).
     """
     ovr = player.get("overall_rating", 75)
-    pot = player.get("potential", ovr)
+    raw_pot = player.get("potential")
+    pot = int(raw_pot) if raw_pot not in (None, 0, "") else None
     full_name = player.get("full_name") or player.get("name", "Unknown Player")
     team = player.get("team") or "Free Agent"
     nat = player.get("nationality") or "Unknown"
     positions = player.get("positions") or player.get("primary_pos", "ST")
-    age = player.get("age", 25)
-    value = player.get("value", "€0")
-    wage = player.get("wage", "€0")
-    sofifa_url = player.get("url") or f"https://sofifa.com/player/{player.get('id', '')}"
-    avatar = player.get("avatar") or ""
+    raw_age = player.get("age")
+    age = int(raw_age) if raw_age not in (None, 0, "") else None
+    value = player.get("value") or ""
+    wage = player.get("wage") or ""
+    is_female = str(player.get("gender") or "male").lower() == "female"
+    sofifa_url = player.get("url") or (
+        "https://www.ea.com/games/ea-sports-fc/ratings" if is_female else f"https://sofifa.com/player/{player.get('id', '')}"
+    )
+    avatar = player.get("avatar") or player.get("avatar_url") or ""
 
     # Dynamic Card Color by OVR
     if ovr >= 90:
@@ -241,24 +296,25 @@ def sofifa_player_embed(player: Dict[str, Any]) -> discord.Embed:
     else:
         color = 0xB45309  # Bronze
 
-    is_cr7 = player.get("id") == 20801 or "cristiano ronaldo" in full_name.lower() or "c. ronaldo" in full_name.lower()
+    is_cr7 = (not is_female) and (player.get("id") == 20801 or "cristiano ronaldo" in full_name.lower() or "c. ronaldo" in full_name.lower())
     goat_tag = " 🐐" if is_cr7 else ""
+    gender_tag = " [Women]" if is_female else ""
     display_title_name = "Cristiano Ronaldo" if is_cr7 else full_name
 
     embed = discord.Embed(
-        title=f"⭐ [{ovr}] {display_title_name}{goat_tag}",
+        title=f"⭐ [{ovr}] {display_title_name}{goat_tag}{gender_tag}",
         url=sofifa_url,
         description=f"🏛️ **{team}**  •  🌍 **{nat}**",
         color=color,
     )
 
-    # Player Face Photo
     if avatar:
         embed.set_thumbnail(url=avatar)
 
+    pot_str = f" (Potential: **{pot}**)" if pot is not None else ""
     embed.add_field(
         name="📊 Rating & Potential",
-        value=f"**{ovr} OVR** (Potential: **{pot}**)",
+        value=f"**{ovr} OVR**{pot_str}",
         inline=True,
     )
     embed.add_field(
@@ -268,28 +324,33 @@ def sofifa_player_embed(player: Dict[str, Any]) -> discord.Embed:
     )
     embed.add_field(
         name="🎂 Age",
-        value=f"**{age}** years old",
+        value=(f"**{age}** years old" if age is not None else "—"),
         inline=True,
     )
+    if value or not is_female:
+        embed.add_field(
+            name="💰 Market Value",
+            value=(f"**{value}**" if value else "—"),
+            inline=True,
+        )
+    if wage or not is_female:
+        embed.add_field(
+            name="💵 Weekly Wage",
+            value=(f"**{wage}** / week" if wage else "—"),
+            inline=True,
+        )
     embed.add_field(
-        name="💰 Market Value",
-        value=f"**{value}**",
-        inline=True,
-    )
-    embed.add_field(
-        name="💵 Weekly Wage",
-        value=f"**{wage}** / week",
-        inline=True,
-    )
-    embed.add_field(
-        name="🔗 SoFIFA Profile",
-        value=f"[View on SoFIFA]({sofifa_url})",
+        name=("🔗 Official Ratings" if is_female else "🔗 SoFIFA Profile"),
+        value=f"[{'View on EA FC' if is_female else 'View on SoFIFA'}]({sofifa_url})",
         inline=True,
     )
 
-    footer_text = "EA Sports FC 26 Database • Sep 19, 2025 Update (r=260004)"
-    if is_cr7:
-        footer_text += " • SIUUU! 🐐"
+    if is_female:
+        footer_text = "EA Sports FC 26 • Sep 2025 Launch Women's Ratings (Top 26) • SoFIFA doesn't list women"
+    else:
+        footer_text = "EA Sports FC 26 Database • Sep 19, 2025 Update (r=260004)"
+        if is_cr7:
+            footer_text += " • SIUUU! 🐐"
     embed.set_footer(
         text=footer_text,
         icon_url="https://cdn.sofifa.net/favicon.ico",

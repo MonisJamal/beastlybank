@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -15,6 +15,7 @@ from discord.ext import commands, tasks
 from utils.checks import is_banker_or_admin
 from utils.embeds import error_embed, send_msg
 from utils.sofifa import fetch_sofifa_players, sofifa_player_embed
+from utils.sofifa_views import SoFIFABrowserView, SoFIFAFilters
 
 logger = logging.getLogger("BeastlyBank.SoFIFA")
 
@@ -69,7 +70,8 @@ async def sofifa_autocomplete(
 
     choices: List[app_commands.Choice[str]] = []
     for p in results:
-        label = f"{p['name']} ({p['overall_rating']} {p['primary_pos']}) • {p['team']}"
+        g_tag = " [F]" if str(p.get("gender") or "male").lower() == "female" else ""
+        label = f"{p['name']}{g_tag} ({p['overall_rating']} {p['primary_pos']}) • {p['team']}"
         if is_goat_alias and (p.get("id") == 20801 or "ronaldo" in p.get("name", "").lower()):
             label = f"🐐 {p['name']} ({p['overall_rating']} {p['primary_pos']}) • {p['team']} [GOAT]"
         if len(label) > 100:
@@ -108,6 +110,7 @@ class SoFIFACog(commands.Cog, name="SoFIFA FC 26"):
             while not self.bot.is_ready():
                 await asyncio.sleep(2)
 
+            await self.db.ensure_sofifa_women_seeded()
             cnt = await self.db.get_cached_sofifa_player_count()
             if cnt < 200:
                 logger.info("Pre-seeding top SoFIFA FC 26 players (current count: %d)...", cnt)
@@ -203,35 +206,91 @@ class SoFIFACog(commands.Cog, name="SoFIFA FC 26"):
 
     @app_commands.command(
         name="sofifa",
-        description="Search any player from the official SoFIFA Sep 19, 2025 FC 26 database.",
+        description="Search or filter FC 26 players (Sep 19, 2025) — men & women, website-style filters.",
     )
-    @app_commands.describe(player="Type player name (autocomplete will suggest matches as you type)")
+    @app_commands.describe(
+        player="Optional player name (leave blank to open the interactive filter browser)",
+        gender="Filter by Men, Women, or All",
+        position="Position or group (GK, CB, LB, RB, CDM, CM, CAM, LM, RM, LW, RW, ST, DEF, MID, ATT)",
+        min_ovr="Minimum OVR (40-99)",
+        max_ovr="Maximum OVR (40-99)",
+        min_pot="Minimum Potential (40-99)",
+        min_age="Minimum Age (15-45)",
+        max_age="Maximum Age (15-45)",
+        nationality="Country name filter (e.g. Spain, France, England)",
+        team="Club name filter (e.g. Barcelona, Real Madrid, Arsenal)",
+        sort="Sort order for filter results",
+    )
     @app_commands.autocomplete(player=sofifa_autocomplete)
-    async def sofifa_slash(self, interaction: discord.Interaction, player: str):
-        """Slash command for player search."""
-        await self._lookup_and_send(interaction, player)
+    async def sofifa_slash(
+        self,
+        interaction: discord.Interaction,
+        player: Optional[str] = None,
+        gender: Literal["all", "male", "female"] = "all",
+        position: Optional[str] = None,
+        min_ovr: Optional[app_commands.Range[int, 40, 99]] = None,
+        max_ovr: Optional[app_commands.Range[int, 40, 99]] = None,
+        min_pot: Optional[app_commands.Range[int, 40, 99]] = None,
+        min_age: Optional[app_commands.Range[int, 15, 45]] = None,
+        max_age: Optional[app_commands.Range[int, 15, 45]] = None,
+        nationality: Optional[str] = None,
+        team: Optional[str] = None,
+        sort: Literal["ovr_desc", "pot_desc", "growth_desc", "age_asc", "age_desc", "value_desc", "wage_desc"] = "ovr_desc",
+    ):
+        """Slash command supporting instant player lookup OR full website-style filtering."""
+        await self.db.ensure_sofifa_women_seeded()
+        has_filters = any([
+            gender != "all",
+            position,
+            min_ovr is not None,
+            max_ovr is not None,
+            min_pot is not None,
+            min_age is not None,
+            max_age is not None,
+            nationality,
+            team,
+            sort != "ovr_desc",
+        ])
+
+        # Direct single-player lookup when player is chosen without extra filters
+        if player and not has_filters:
+            await self._lookup_and_send(interaction, player)
+            return
+
+        await interaction.response.defer()
+        filters = SoFIFAFilters(
+            query=(player or "").strip(),
+            gender=gender,
+            position=(position or "ALL").strip().upper(),
+            min_ovr=min_ovr,
+            max_ovr=max_ovr,
+            min_pot=min_pot,
+            min_age=min_age,
+            max_age=max_age,
+            nationality=(nationality or "").strip(),
+            team=(team or "").strip(),
+            sort=sort,
+            page=0,
+        )
+        view = SoFIFABrowserView(db=self.db, filters=filters)
+        embed = await view.load()
+        await send_msg(interaction, embed=embed, view=view)
 
     # ------------------ Prefix Command ------------------ #
 
     @commands.command(name="sofifa", aliases=["sofifaplayer", "fut", "fc26", "futplayer"])
     async def sofifa_prefix(self, ctx: commands.Context, *, player: Optional[str] = None):
-        """Prefix command for player search: `bb!sofifa <player_name>`."""
-        if not player or not player.strip():
-            await ctx.send(
-                embed=error_embed(
-                    "Missing Player Name",
-                    "Please provide a player name to search!\n\n"
-                    "**Usage:** `bb!sofifa <player_name>`\n"
-                    "**Examples:**\n"
-                    "• `bb!sofifa Mbappe`\n"
-                    "• `bb!sofifa Haaland`\n"
-                    "• `bb!sofifa Jude Bellingham`\n"
-                    "• `bb!sofifa Lamine Yamal`\n\n"
-                    "💡 *You can also use `/sofifa` for live autocomplete suggestions as you type!*",
-                )
-            )
+        """Prefix command: `bb!sofifa` (browser), `bb!sofifa women`, or `bb!sofifa <player_name>`."""
+        await self.db.ensure_sofifa_women_seeded()
+        clean = (player or "").strip()
+        low = clean.lower()
+        if not clean or low in ("all", "men", "male", "women", "female", "browse", "filter"):
+            g = "female" if low in ("women", "female") else ("male" if low in ("men", "male") else "all")
+            view = SoFIFABrowserView(db=self.db, filters=SoFIFAFilters(gender=g))
+            embed = await view.load()
+            await ctx.send(embed=embed, view=view)
             return
-        await self._lookup_and_send(ctx, player)
+        await self._lookup_and_send(ctx, clean)
 
     # ------------------ Banker Pre-seeding Command ------------------ #
 
